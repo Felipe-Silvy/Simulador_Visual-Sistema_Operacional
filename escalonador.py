@@ -1,79 +1,93 @@
+import importlib.util
+import os
 import random
+
+# Registro dos algoritmos disponíveis (nome em MAIÚSCULAS -> classe).
+# Novos algoritmos entram aqui sem mexer no simulador (req. A.4.2).
+ESCALONADORES = {}
+
+
+def registrar_escalonador(classe):
+    """Decorador que registra uma estratégia de escalonamento pelo seu nome_politica."""
+    ESCALONADORES[classe.nome_politica.upper()] = classe
+    return classe
+
+
+def carregar_plugins(pasta=None):
+    """
+    Importa todo arquivo .py da pasta 'escalonadores/' (ao lado deste arquivo).
+    Cada plugin só precisa declarar uma subclasse de EscalonadorStrategy
+    decorada com @registrar_escalonador. Devolve (carregados, erros).
+    """
+    pasta = pasta or os.path.join(os.path.dirname(os.path.abspath(__file__)), "escalonadores")
+    carregados, erros = [], []
+    if not os.path.isdir(pasta):
+        return carregados, erros
+    for nome in sorted(os.listdir(pasta)):
+        if not nome.endswith(".py") or nome.startswith("_"):
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location(f"plugin_{nome[:-3]}", os.path.join(pasta, nome))
+            modulo = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(modulo)
+            carregados.append(nome)
+        except Exception as e:  # um plugin com defeito não pode derrubar o simulador
+            erros.append(f"{nome}: {e}")
+    return carregados, erros
+
 
 class EscalonadorStrategy:
     """
-    Classe base (Strategy) para definir a estratégia de escalonamento de tarefas.
-    Implementa a lógica comum de ordenação e tratamento de empates.
+    Classe base (Strategy). O escalonador é, essencialmente, uma função que recebe as
+    candidatas e devolve quais devem ocupar as CPUs. Aplica os desempates do req. A.4.3.
     """
     nome_politica = "BASE"
 
     def chave_prioridade(self, tcb):
-        """
-        Método abstrato que deve ser implementado pelas subclasses.
-        Define o critério de prioridade específico de cada algoritmo.
-        Menor valor numérico indica maior prioridade.
-        """
+        """Critério principal do algoritmo (menor valor = maior prioridade)."""
         raise NotImplementedError("O algoritmo precisa implementar chave_prioridade")
 
     def selecionar(self, candidatas, num_cpus, tempo):
-        """
-        Seleciona as tarefas candidatas mais prioritárias para ocuparem as CPUs disponíveis.
-        Trata também desempates e sorteios quando necessário.
-        """
-        # Ordena as candidatas da mais prioritária para a menos prioritária, usando desempate aleatório se necessário
-        ordenadas = sorted(candidatas, key=lambda t: (self._chave_completa(t), random.random()))
-
+        """Devolve (escolhidas, sorteadas): as N mais prioritárias e as decididas por sorteio."""
+        # random.random() só desempata o que continuar empatado após todas as chaves
+        ordenadas = sorted(candidatas, key=lambda t: (self.chave_completa(t), random.random()))
         escolhidas = ordenadas[:num_cpus]
         sorteadas = []
         if len(ordenadas) > num_cpus:
-            chave_corte = self._chave_completa(ordenadas[num_cpus - 1])
-            if chave_corte == self._chave_completa(ordenadas[num_cpus]):
-                # Caso o corte caia em um empate, as tarefas empatadas ganham via sorteio
-                sorteadas = [t for t in escolhidas if self._chave_completa(t) == chave_corte]
-
+            chave_corte = self.chave_completa(ordenadas[num_cpus - 1])
+            if chave_corte == self.chave_completa(ordenadas[num_cpus]):
+                # O corte caiu no meio de um empate: as empatadas escolhidas ganharam no sorteio
+                sorteadas = [t for t in escolhidas if self.chave_completa(t) == chave_corte]
         return escolhidas, sorteadas
 
-    def _chave_completa(self, tcb):
+    def chave_completa(self, tcb):
         """
-        Combina o critério principal do algoritmo com os critérios de desempate exigidos (req. 4.3),
-        na seguinte ordem de preferência:
-        1. Prioridade do algoritmo específico.
-        2. Tarefas que já estão em execução (evita troca desnecessária de contexto).
-        3. Prazo (deadline) mais próximo.
-        4. Ordem de chegada (quem chegou primeiro).
-        5. Menor duração.
+        Critério do algoritmo + desempates (req. A.4.3), nesta ordem:
+        1. quem já está executando (evita troca de contexto inútil);
+        2. menor prazo; 3. chegou antes; 4. menor duração; 5. sorteio (em selecionar).
         """
         return (
-            self.chave_prioridade(tcb),                    # Critério principal do algoritmo
-            0 if tcb.estado == "EXECUTANDO" else 1,        # 1º desempate: prioriza quem já está executando
-            tcb.prazo,                                     # 2º desempate: prazo absoluto ou relativo
-            tcb.ingresso,                                  # 3º desempate: ordem de chegada (FIFO)
-            tcb.duracao,                                   # 4º desempate: menor duração de execução
+            self.chave_prioridade(tcb),
+            0 if tcb.estado == "EXECUTANDO" else 1,
+            tcb.prazo,
+            tcb.ingresso,
+            tcb.duracao,
         )
 
+
+@registrar_escalonador
 class EscalonadorRM(EscalonadorStrategy):
-    """
-    Implementação do escalonador Rate Monotonic (RM).
-    Atribui prioridades estáticas com base no período da tarefa.
-    """
+    """Rate Monotonic: prioridade fixa, menor período = maior prioridade."""
     nome_politica = "RM"
 
     def chave_prioridade(self, tcb):
-        return tcb.periodo              # Menor período tem maior prioridade (prioridade fixa)
+        return abs(tcb.periodo)
 
 
+@registrar_escalonador
 class EscalonadorEDF(EscalonadorStrategy):
-    """
-    Implementação do escalonador Earliest Deadline First (EDF).
-    Atribui prioridades dinâmicas com base no prazo absoluto da tarefa.
-    """
+    """Earliest Deadline First: prioridade dinâmica pelo prazo absoluto."""
     nome_politica = "EDF"
 
     def chave_prioridade(self, tcb):
-        return tcb.deadline_absoluto    # Deadline mais próximo tem maior prioridade (prioridade dinâmica)
-
-# Dicionário de mapeamento para instanciar os escalonadores disponíveis pelo nome
-ESCALONADORES = {
-    "RM": EscalonadorRM,
-    "EDF": EscalonadorEDF,
-}
+        return tcb.deadline_absoluto

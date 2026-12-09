@@ -1,16 +1,25 @@
 import copy
 
+
 class SnapshotSimulacao:
     """
-    Guarda uma cópia completa do estado do simulador num determinado tick.
-    Útil para permitir que o usuário volte no tempo ou edite cenários sem perder o que já foi feito.
+    Memento: cópia completa do estado do simulador num tick.
+    Tudo é copiado numa única chamada de deepcopy para que as referências cruzadas
+    (CPU -> tarefa, servidor -> tarefa servida, filas) continuem apontando para os
+    mesmos objetos copiados.
     """
-    def __init__(self, relogio, processadores, tarefas, fila_prontos):
+
+    def __init__(self, relogio, processadores, tarefas, fila_prontos,
+                 fila_aperiodicas, nome_escalonador):
         self.relogio = relogio
-        # Cria uma cópia profunda (deep copy) para isolar os objetos do estado atual
-        self.processadores, self.tarefas, self.fila_prontos = copy.deepcopy(
-            (processadores, tarefas, fila_prontos))
+        # O algoritmo ativo agora é guardado: retroceder restaura também o algoritmo
+        self.nome_escalonador = nome_escalonador
+        self.processadores, self.tarefas, self.fila_prontos, self.fila_aperiodicas = (
+            copy.deepcopy((processadores, tarefas, fila_prontos, fila_aperiodicas))
+        )
 
     def copiar_estado(self):
-        # Retorna uma cópia independente de todo o estado guardado neste snapshot
-        return copy.deepcopy((self.processadores, self.tarefas, self.fila_prontos))
+        # Devolve uma cópia, para que o snapshot guardado nunca seja alterado
+        return copy.deepcopy(
+            (self.processadores, self.tarefas, self.fila_prontos, self.fila_aperiodicas)
+        )
