@@ -3,7 +3,17 @@ Modelo do gráfico de Gantt, independente de interface.
 
 Primeiro o gráfico é descrito como uma lista de "primitivas" (retângulos, linhas, textos...).
 Depois a MESMA lista é desenhada no Canvas do Tkinter e exportada para SVG, garantindo que
-a tela e o arquivo sejam idênticos. Eixo Y: ID menor fica mais perto do eixo X (req. A.2.5).
+a tela e o arquivo sejam idênticos (e que a exportação não seja um "print" da janela, req. A.2.4).
+
+Eixo Y (req. A.2.5): as tarefas são ordenadas por ID crescente e a linha de índice 0 (menor ID)
+é desenhada EMBAIXO, encostada no eixo do tempo; cada ID maior fica uma linha acima.
+
+Como se lê a execução de servidores (req. B.4), sempre com um padrão de preenchimento próprio:
+  * linha do SERVIDOR: bloco hachurado, rótulo "→ X" = tarefa X que ele está atendendo;
+  * linha da APERIÓDICA/ESPORÁDICA: bloco sólido com borda grossa tracejada, rótulo "← S" =
+    servidor S que a atende;
+  * painel das CPUs: o mesmo bloco de borda tracejada, com a tarefa e o servidor.
+A seta no rótulo deixa a direção do vínculo explícita, sem depender de ler cores.
 """
 from xml.sax.saxutils import escape
 
@@ -13,12 +23,12 @@ CELL_W, CELL_H, MARG_X, MARG_Y = 36, 40, 110, 40
 
 TIPOS_BLOCO = ("EXECUCAO", "EXEC_SERVIDOR", "EXEC_APERIODICA", "SUSPENSAO")
 TIPOS_MARCADOR = ("CHEGADA", "FIM", "DEADLINE_MISS", "ATIVACAO_IGNORADA",
-                  "SORTEIO", "REJEICAO", "REPOSICAO", "ESGOTADA")
+                  "SORTEIO", "REJEICAO", "REPOSICAO", "ESGOTADA", "DESCARTE")
 
 ITENS_LEGENDA = [
     ("bloco", "EXECUCAO", "Execução (periódica)"),
-    ("bloco", "EXEC_SERVIDOR", "Servidor executando"),
-    ("bloco", "EXEC_APERIODICA", "Aperiódica/esporádica"),
+    ("bloco", "EXEC_SERVIDOR", "Servidor (→ tarefa atendida)"),
+    ("bloco", "EXEC_APERIODICA", "Aperiód./esporád. (← servidor)"),
     ("bloco", "SUSPENSAO", "Tarefa suspensa"),
     ("bloco", "CPU_OFF", "CPU desligada"),
     ("marc", "CHEGADA", "Chegada / ativação"),
@@ -29,10 +39,13 @@ ITENS_LEGENDA = [
     ("marc", "REJEICAO", "Rejeitada (escalonab.)"),
     ("marc", "REPOSICAO", "Reposição de capacidade"),
     ("marc", "ESGOTADA", "Capacidade esgotada"),
+    ("marc", "DESCARTE", "Capacidade descartada (PS)"),
 ]
 
 
 def rotulo_tarefa(tid):
+    """Rótulo exibido de uma tarefa. Um ID puramente numérico ('1') vira 'T1' para não ser
+    confundido com um número do eixo. O leitor avisa se isso colidir com um ID 'T1' real."""
     tid = str(tid)
     return f"T{tid}" if tid.isdigit() else tid
 
@@ -67,6 +80,8 @@ def _texto(x, y, txt, cor="#000000", tam=9, negrito=False, ancora="center"):
 
 
 def _poly(pontos, fill, outline=None):
+    """Primitiva de polígono (usada nos ícones). Desenhada igual no Canvas e no SVG, o que garante
+    que a imagem exportada é idêntica à tela."""
     return {"t": "poly", "pts": pontos, "fill": fill, "outline": outline or fill}
 
 
@@ -99,6 +114,8 @@ def _hachura(x0, y0, x1, y1, passo=7):
 
 
 def _pontos(x0, y0, x1, y1, passo=6):
+    """Pontos de preenchimento pontilhado, usados no estado SUSPENSA (req. A.2.1: preto com
+    preenchimento diferente do sólido)."""
     pts, y = [], y0 + 3
     while y < y1 - 1:
         x = x0 + 3
@@ -119,6 +136,10 @@ def _bloco(prims, tipo, x0, y0, x1, y1, cor="#9e9e9e", rot1="", rot2=""):
         prims.append(_rect(x0, y0, x1, y1, cor))
         for a, b, c, d in _hachura(x0, y0, x1, y1):
             prims.append(_linha(a, b, c, d, txt, 1))
+        if rot1 or rot2:
+            # "Placa" na cor do bloco atrás do texto: sem ela as listras cortam as letras
+            px, py = (x0 + x1) / 2, (y0 + y1) / 2
+            prims.append(_rect(px - 15, py - 11, px + 15, py + 11, cor, cor, 1))
     elif tipo == "EXEC_APERIODICA":                # sólido com borda grossa tracejada
         prims.append(_rect(x0, y0, x1, y1, cor, "#000000", 3, (4, 2)))
     elif tipo == "SUSPENSAO":                      # preto pontilhado
@@ -156,6 +177,10 @@ def _marcador(prims, tipo, x, y0, y1):
         prims.append(_linha(x - 3.5, y0 - 11.5, x + 3.5, y0 - 4.5, "#8b0000", 2))
     elif tipo == "REPOSICAO":
         prims.append(_poly([(x, y1 + 3), (x + 5, y1 + 8), (x, y1 + 13), (x - 5, y1 + 8)], "#009688"))
+    elif tipo == "DESCARTE":                       # quadrado vazado com X: capacidade jogada fora
+        prims.append(_rect(x - 4, y0 - 12, x + 4, y0 - 4, None, "#795548", 2))
+        prims.append(_linha(x - 4, y0 - 12, x + 4, y0 - 4, "#795548", 1))
+        prims.append(_linha(x + 4, y0 - 12, x - 4, y0 - 4, "#795548", 1))
     elif tipo == "ESGOTADA":
         prims.append(_rect(x - 4, y0 - 12, x + 4, y0 - 4, "#795548", "#795548"))
 
@@ -179,6 +204,7 @@ def construir_gantt(tarefas, cpus_info, tick_atual, cell_w=CELL_W, cell_h=CELL_H
     altura = y_cpu + len(cpus_info) * cell_h + 30
 
     def xt(t):
+        """Converte um tick em coordenada x do desenho."""
         return marg_x + t * cell_w
 
     # Grade e eixo do tempo (rótulos nas fronteiras dos ticks)
@@ -203,10 +229,15 @@ def construir_gantt(tarefas, cpus_info, tick_atual, cell_w=CELL_W, cell_h=CELL_H
             if ev.tipo in TIPOS_BLOCO:
                 for t in range(ev.tempo_inicio, ev.tempo_fim):
                     rot1 = f"C{ev.cpu_id}" if (multi_cpu and ev.cpu_id is not None) else ""
-                    rot2 = rotulo_tarefa(ev.detalhe) if ev.detalhe is not None else ""
+                    rot2 = ""
+                    if ev.detalhe is not None:
+                        # → servidor atende a tarefa X;  ← tarefa é atendida pelo servidor S
+                        seta = "→" if ev.tipo == "EXEC_SERVIDOR" else "←"
+                        rot2 = seta + rotulo_tarefa(ev.detalhe)
                     _bloco(prims, ev.tipo, xt(t), y0, xt(t) + cell_w, y1, tcb.cor, rot1, rot2)
                     if ev.tipo in ("EXECUCAO", "EXEC_APERIODICA"):
-                        cpu_tick[(ev.cpu_id, t)] = (tid, tcb.cor)
+                        via = ev.detalhe if ev.tipo == "EXEC_APERIODICA" else None
+                        cpu_tick[(ev.cpu_id, t)] = (tid, tcb.cor, via)
             elif ev.tipo in TIPOS_MARCADOR:
                 _marcador(prims, ev.tipo, xt(ev.tempo_inicio), y0, y1)
 
@@ -216,13 +247,24 @@ def construir_gantt(tarefas, cpus_info, tick_atual, cell_w=CELL_W, cell_h=CELL_H
         y0 = y_cpu + i * cell_h + 3
         y1 = y0 + cell_h - 6
         prims.append(_texto(marg_x - 8, (y0 + y1) / 2 - 6, f"CPU {info['id']}", "#000000", 9, True, "e"))
-        prims.append(_texto(marg_x - 8, (y0 + y1) / 2 + 7, f"off: {info['tempo_desligado']}", "#555555", 7, False, "e"))
+        removida = info.get("removida_em")
+        sub = f"off: {info['tempo_desligado']}" if removida is None else f"removida t={removida}"
+        prims.append(_texto(marg_x - 8, (y0 + y1) / 2 + 7, sub, "#555555", 7, False, "e"))
+        if removida is not None:
+            # A partir da remoção a CPU não existe mais: linha tracejada marca o instante
+            prims.append(_linha(xt(removida), y0, xt(removida), y1, "#555555", 2, (3, 2)))
         for t in range(n_ticks):
             if t in info["ticks_desligada"]:
                 _bloco(prims, "CPU_OFF", xt(t), y0, xt(t) + cell_w, y1)
             elif (info["id"], t) in cpu_tick:
-                tid, cor = cpu_tick[(info["id"], t)]
-                _bloco(prims, "EXECUCAO", xt(t), y0, xt(t) + cell_w, y1, cor, rotulo_tarefa(tid))
+                tid, cor, via = cpu_tick[(info["id"], t)]
+                if via is None:
+                    _bloco(prims, "EXECUCAO", xt(t), y0, xt(t) + cell_w, y1, cor, rotulo_tarefa(tid))
+                else:
+                    # Tarefa atendida por servidor: mesmo estilo (borda tracejada) das linhas de
+                    # tarefa e o servidor no rótulo, para o painel de CPU dizer QUEM está atendendo.
+                    _bloco(prims, "EXEC_APERIODICA", xt(t), y0, xt(t) + cell_w, y1, cor,
+                           rotulo_tarefa(tid), "←" + rotulo_tarefa(via))
     return prims, largura, altura, xt(tick_atual)
 
 
@@ -263,6 +305,7 @@ def desenhar_no_canvas(canvas, prims):
 
 
 def _dash_svg(d):
+    """Converte o padrão de tracejado das primitivas para o atributo stroke-dasharray do SVG."""
     return f' stroke-dasharray="{",".join(str(v) for v in d)}"' if d else ""
 
 

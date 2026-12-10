@@ -1,12 +1,20 @@
 class Processador:
-    """Representa uma unidade de processamento (CPU) do sistema."""
+    """
+    Representa uma unidade de processamento (CPU) do sistema.
+
+    Uma CPU "desligada" não é um erro: é o estado em que ela fica quando não há tarefa pronta
+    para ela (req. A.1.2). O tempo acumulado e cada tick desligado são guardados para a
+    interface informar o usuário e o Gantt desenhar o intervalo, sem recalcular nada.
+    """
 
     def __init__(self, id):
         self.id = id
         self.estado = "DESLIGADO"             # "ATIVO" ou "DESLIGADO"
         self.tarefa_atual = None              # Tarefa (ou servidor) rodando nesta CPU
         self.tempo_desligado_acumulado = 0    # Total de ticks desligada (req. 1.2)
-        self.ticks_desligada = []             # Cada tick em que ficou desligada (para o Gantt)
+        self.ticks_desligada = []             # Cada tick em que ficou desligada (para o Gantt); lista e
+                                              # não só o total, porque o Gantt precisa saber ONDE
+        self.removida_em = None               # Tick em que o usuário retirou a CPU (None = ativa)
 
     def alocar_tarefa(self, tcb):
         # Atribui a tarefa à CPU e marca ambos como ativos
@@ -31,4 +39,6 @@ class Processador:
         self.estado = "DESLIGADO"
 
     def registrar_tick_desligado(self, tick):
+        """Anota que a CPU ficou desligada neste tick, para o Gantt e o painel mostrarem os
+        intervalos (req. A.1.2)."""
         self.ticks_desligada.append(tick)
