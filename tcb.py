@@ -29,7 +29,13 @@ class TCB:
     """
     Bloco de Controle de Tarefa (Task Control Block).
     Guarda, numa única estrutura, tudo sobre uma tarefa periódica, aperiódica,
-    esporádica ou servidor: parâmetros de entrada, estado e histórico de eventos.
+    esporádica ou servidor: parâmetros de entrada, estado e histórico de eventos (req. A.1.3).
+
+    Servidores usam os mesmos campos das demais tarefas (duracao = capacidade, periodo =
+    período de reposição) em vez de uma classe à parte: o formato do arquivo é o mesmo (req. B.2.1)
+    e o escalonador RM/EDF trata servidor e periódica pela mesma chave de prioridade.
+    O histórico de eventos mora aqui porque o Gantt é desenhado SÓ a partir dele: nada é
+    "adivinhado" pela interface, então tela e SVG exportado não podem divergir.
     """
 
     def __init__(self, id, cor, ingresso, duracao, periodo, prazo, eventos):
@@ -47,6 +53,8 @@ class TCB:
         self.instantes_esporadicos = self._parsear_eventos_esporadicos()
 
         # ---- Estado dinâmico ----
+        # O teste de escalonabilidade NÃO roda ao carregar o arquivo: toda tarefa nasce NOVA e
+        # só é avaliada no instante do seu ingresso (req. B.3, tarefas criadas durante a execução).
         # NOVA -> (teste de escalonabilidade) -> AGUARDANDO | REJEITADA
         # AGUARDANDO -> PRONTA -> EXECUTANDO -> AGUARDANDO/TERMINADA ; SUSPENSA (manual)
         self.estado = "NOVA"
@@ -60,6 +68,19 @@ class TCB:
         self.cpu_atual = None             # CPU onde está executando agora (None se nenhuma)
         self.motivo_rejeicao = ""
         self.historico_eventos = []       # Linha do tempo para o Gantt
+        # Referência da série de ativações periódicas: ativa em inicio_periodos + k*periodo.
+        # Nasce igual ao ingresso; só muda quando o usuário altera o PERÍODO durante a simulação
+        # (o novo período passa a contar a partir da última ativação, sem "pular" para uma fase
+        # que não tem relação com o que já executou). Campo separado de `ingresso` para não
+        # perder o instante de criação informado no arquivo.
+        self.inicio_periodos = ingresso
+        # Aperiódica escolhida por SORTEIO na fila (critério 5 do req. A.4.3): o marcador só é
+        # desenhado quando ela (re)começa a executar, não quando é retirada da fila.
+        self.sorteio_pendente = False
+        # Aperiódica/esporádica aceita COM garantia de prazo por um servidor PS/DS/SS (e não "sem
+        # garantia", via BS ou com o teste desligado). Admissões futuras não podem quebrar a
+        # garantia das esporádicas marcadas aqui (ver admissao._protege_esporadicas).
+        self.garantida = False
 
         # ---- Estado exclusivo dos servidores ----
         self.capacidade_atual = 0         # Capacidade restante
@@ -67,6 +88,7 @@ class TCB:
         self.reposicoes = []              # Sporadic Server: lista de (instante, quantidade)
         self.inicio_ocupacao = None       # Sporadic Server: início do intervalo de consumo
         self.consumo_ocupacao = 0         # Sporadic Server: consumo desse intervalo
+        self.apto_desde = None            # Servidor: instante em que ficou apto a executar (base do prazo do SS)
         self.ativacoes_periodicas = 0     # Períodos já iniciados (critério de parada)
 
     # ---------- Classificação ----------
@@ -80,16 +102,31 @@ class TCB:
         return "PERIODICA"
 
     def eh_servidor(self):
+        """Verdadeiro para BS/PS/DS/SS (tipo identificado pelo prefixo do ID, req. B.2)."""
         return self.tipo.startswith("SERVIDOR_")
 
     def eh_aperiodica_ou_esporadica(self):
+        """Verdadeiro para tarefas que só podem rodar por meio de servidores (req. B.1.1)."""
         return self.tipo in ("APERIODICA", "ESPORADICA")
 
     def instancia_ativa(self):
+        """Verdadeiro se a tarefa tem uma instância em andamento (pronta, executando ou suspensa)."""
         return self.estado in ESTADOS_INSTANCIA_ATIVA
 
+    def atingiu_limite_execucoes(self):
+        """
+        True se esta periódica já concluiu LIMITE_INSTANCIAS execuções (req. A.4.4).
+        Existe como método (e não só dentro de concluir_execucao) para que o simulador possa
+        perguntar ANTES de reativar a tarefa: assim o limite vale mesmo que o estado tenha sido
+        alterado por outro caminho (edição manual, retrocesso/avanço do histórico).
+        """
+        return self.tipo == "PERIODICA" and self.execucoes_concluidas >= LIMITE_INSTANCIAS
+
     def _parsear_eventos_esporadicos(self):
-        # Converte os instantes relativos da lista_eventos em ticks absolutos (ingresso + instante)
+        # Converte os instantes relativos da lista_eventos em ticks absolutos (ingresso + instante),
+        # como pede o req. B.1.3 ("tempo relativo ao instante de criação da tarefa"). A ordem e o
+        # intervalo mínimo já foram validados pelo leitor; o sorted() aqui só protege tarefas
+        # criadas por outros caminhos.
         if self.periodo >= 0 or not self.eventos:
             return []
         instantes = []
@@ -100,8 +137,10 @@ class TCB:
         return sorted(instantes)
 
     def reajustar_ingresso(self, novo_ingresso):
-        # Usado ao criar tarefas durante a simulação: recalcula os instantes absolutos
+        # Usado ao criar tarefas durante a simulação (ou editar o ingresso de uma tarefa que
+        # ainda não entrou): recalcula os instantes absolutos e a base das ativações periódicas
         self.ingresso = novo_ingresso
+        self.inicio_periodos = novo_ingresso
         self.instantes_esporadicos = self._parsear_eventos_esporadicos()
 
     # ---------- Ciclo de vida ----------
@@ -115,12 +154,16 @@ class TCB:
 
     def adicionar_evento(self, tipo, tempo_inicio, tempo_fim, cpu_id=None,
                          houve_sorteio=False, detalhe=None):
+        """Registra um evento no histórico do TCB. Tudo o que o Gantt desenha vem daqui, e o TCB
+        guarda a vida inteira da tarefa (req. A.1.3)."""
         self.historico_eventos.append(
             EventoGantt(tipo, tempo_inicio, tempo_fim, cpu_id, houve_sorteio, detalhe)
         )
 
     def concluir_execucao(self):
-        # Chamado quando a instância atinge a duração
+        # Chamado quando a instância atinge a duração. Concluir é diferente de ser ativada: o
+        # contador do limite de 10 (req. A.4.4) conta instâncias CONCLUÍDAS, então ativações
+        # ignoradas por atraso não adiantam o fim da simulação.
         self.execucoes_concluidas += 1
         self.cpu_atual = None
         if self.tipo == "APERIODICA":

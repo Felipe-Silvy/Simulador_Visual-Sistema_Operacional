@@ -20,15 +20,31 @@ class LeitorConfiguracao:
     Lê e valida o arquivo de configuração (texto simples).
     Todos os problemas são acumulados em self.erros / self.avisos, com o número da
     linha, para serem mostrados ao usuário (req. A.3.3.6).
+
+    Regra de projeto (req. A.3.3.7): SÓ é erro de carregamento o que torna a linha impossível de
+    interpretar (campo ausente, não numérico, id repetido, cor inválida, lista de esporádicas
+    malformada). Um arquivo que respeita o formato mas descreve um sistema "impossível" (p.ex.
+    capacidade de servidor maior que o período, carga acima da capacidade das CPUs) CARREGA
+    normalmente: o leitor apenas avisa, e quem rejeita é o teste de escalonabilidade do Projeto B,
+    executado pelo simulador na admissão da tarefa (admissao.py). Misturar as duas coisas faria
+    arquivos válidos falharem ao abrir e esconderia a justificativa do teste no log da simulação.
+    O leitor NUNCA chama admissao.py por esse motivo.
     """
 
     def __init__(self, descricao="Leitor do arquivo de configuração"):
+        """Começa com os valores padrão (req. A.3.2), que são sobrescritos pelo que o arquivo ou a
+        interface informar."""
         self.escalonador = ALGORITMO_PADRAO
         self.quantum = QUANTUM_PADRAO
         self.num_cpus = CPUS_PADRAO
         self.tarefas = []
         self.erros = []
         self.avisos = []
+        # Subconjunto de `avisos` que indica um sistema que NÃO vai funcionar como descrito
+        # (aperiódica sem servidor, duração > prazo, capacidade > período). O arquivo carrega
+        # (req. A.3.3.7), mas a interface mostra estes num pop-up em vez de deixá-los só no log
+        # (cenários 6 e 7 do checklist: "o sistema deve alertar").
+        self.alertas = []
         self.descricao = descricao
         self._ids = set()          # IDs já usados (comparação sem diferenciar maiúsculas)
 
@@ -79,6 +95,10 @@ class LeitorConfiguracao:
     # ---------------------------------------------------------------- cabeçalho
     def _ler_cabecalho(self, numero, linha):
         campos = self._separar(linha)
+        # No cabeçalho, campos vazios no fim (p.ex. "RM;1;2;;") não carregam informação: são
+        # descartados, para um ';' a mais não virar erro de "campos demais".
+        while campos and campos[-1] == "":
+            campos.pop()
         pre = f"Linha {numero}: "
         if not 1 <= len(campos) <= 3:
             self.erros.append(pre + "esperado 'algoritmo;quantum;qtde_cpus'.")
@@ -117,6 +137,9 @@ class LeitorConfiguracao:
         return PALETA_PADRAO[len(self._ids) % len(PALETA_PADRAO)]
 
     def _inteiro(self, texto, nome, erros, padrao=None, usados=None):
+        """Converte um campo para inteiro. Campo vazio usa o valor padrão (registrado em 'usados'
+        para avisar o usuário) ou vira erro se for obrigatório. Texto não numérico vira erro com
+        o valor recebido, para a mensagem ser clara (req. A.3.3.6)."""
         if texto == "":
             if padrao is None:
                 erros.append(f"campo '{nome}' é obrigatório")
@@ -130,6 +153,9 @@ class LeitorConfiguracao:
             return None
 
     def _ler_tarefa(self, linha, numero):
+        """Valida uma linha de tarefa: ID único (sem diferenciar maiúsculas), cor hexadecimal,
+        inteiros, tipo pelo prefixo do ID e período (0 = aperiódica, negativo = esporádica com
+        instantes validados). Erros param a linha; problemas não fatais viram avisos."""
         pre = f"Linha {numero}: " if numero else ""
         campos = self._separar(linha)
         if len(campos) < 4:
@@ -182,9 +208,10 @@ class LeitorConfiguracao:
                 if periodo < 0:
                     erros.append("servidor BS não aceita período negativo")
             elif periodo < 1:
+                # Sem período não há como repor capacidade nem calcular "% periodo": linha inválida
                 erros.append(f"servidor {sigla} precisa de periodo >= 1 (período de reposição)")
-            elif duracao > periodo:
-                erros.append(f"capacidade (duracao={duracao}) maior que o período ({periodo})")
+            # capacidade > período NÃO é erro de arquivo: o formato permite, e a recusa
+            # (com justificativa) é do teste de escalonabilidade na admissão. Ver aviso abaixo.
         elif periodo < 0:
             instantes, e = self._ler_instantes_esporadica(campos[6:], abs(periodo))
             erros.extend(e)
@@ -206,16 +233,32 @@ class LeitorConfiguracao:
                 prazo = None            # aperiódica sem prazo informado: sem deadline
         if usados:
             self.avisos.append(pre + f"valores padrão usados em '{raw_id}': {', '.join(usados)}.")
-        if prazo is not None and duracao > prazo:
-            self.avisos.append(pre + f"'{raw_id}': duracao ({duracao}) maior que o prazo ({prazo}); "
-                               "o prazo nunca será cumprido.")
+        if eh_servidor and sigla != "BS" and duracao > periodo:
+            self._alertar(pre + f"servidor '{raw_id}': capacidade ({duracao}) maior que o período "
+                          f"({periodo}); o arquivo será carregado, mas o teste de escalonabilidade "
+                          "vai rejeitar o servidor na admissão.")
+        elif prazo is not None and duracao > prazo and not (eh_servidor and sigla == "BS"):
+            self._alertar(pre + f"'{raw_id}': duracao ({duracao}) maior que o prazo ({prazo}); "
+                          "o prazo nunca será cumprido.")
 
         eventos = [c for c in campos[6:] if c]
+        if eventos and periodo >= 0:
+            # Nesta versão do enunciado (v0.7) a lista_eventos só tem significado para esporádicas
+            # (req. B.1.3). Ignorar em silêncio esconderia do usuário que ela não teve efeito.
+            self.avisos.append(pre + f"lista_eventos de '{raw_id}' ignorada: só é usada por tarefas "
+                               "esporádicas (período negativo).")
         self.tarefas.append(TCB(raw_id, cor, ingresso, duracao, periodo, prazo, eventos))
         self._ids.add(raw_id.upper())
 
     def _ler_instantes_esporadica(self, campos_eventos, minimo):
-        """Valida lista_eventos 'i1,i2,...' e o intervalo mínimo entre ocorrências (req. B.1.3)."""
+        """
+        Valida a lista_eventos 'i1,i2,...' de uma esporádica (req. B.1.3): instantes inteiros
+        >= 0, em ordem ESTRITAMENTE crescente e separados por pelo menos `minimo` (= |periodo|).
+
+        A lista é verificada exatamente na ordem em que foi escrita; ela NÃO é ordenada antes.
+        Ordenar primeiro "consertaria" em silêncio um arquivo errado (p.ex. '10,3,20') e o usuário
+        nunca saberia que o arquivo não obedece ao formato.
+        """
         instantes, erros = [], []
         for campo in campos_eventos:
             for pedaco in campo.split(","):
@@ -233,18 +276,38 @@ class LeitorConfiguracao:
         if not instantes and not erros:
             erros.append("esporádica precisa informar instantes na lista_eventos (ex.: 0,10,25)")
         if not erros:
-            instantes.sort()
             for a, b in zip(instantes, instantes[1:]):
-                if b - a < minimo:
-                    erros.append(f"intervalo entre {a} e {b} é menor que o mínimo permitido ({minimo})")
+                if b < a:
+                    erros.append(f"instantes fora de ordem crescente: {b} aparece depois de {a} "
+                                 "(a lista_eventos deve estar em ordem crescente)")
+                elif b == a:
+                    erros.append(f"instante {a} repetido na lista_eventos da esporádica")
+                elif b - a < minimo:
+                    erros.append(f"intervalo entre {a} e {b} ({b - a}) é menor que o período "
+                                 f"mínimo entre ocorrências ({minimo})")
         return instantes, erros
+
+    def _alertar(self, texto):
+        """Registra um aviso grave: fica no log, como todo aviso, e também na lista de alertas que
+        a interface mostra em janela ao carregar."""
+        self.avisos.append(texto)
+        self.alertas.append(texto)
 
     def _verificar_consistencia_global(self):
         # Avisos que dependem do arquivo todo
         if any(t.eh_aperiodica_ou_esporadica() for t in self.tarefas) and \
                 not any(t.eh_servidor() for t in self.tarefas):
-            self.avisos.append("Há tarefas aperiódicas/esporádicas, mas nenhum servidor (BS/PS/DS/SS): "
-                               "elas serão rejeitadas pelo teste de escalonabilidade.")
+            self._alertar("Há tarefas aperiódicas/esporádicas, mas nenhum servidor (BS/PS/DS/SS): "
+                          "elas serão rejeitadas pelo teste de escalonabilidade (req. B.1.1: só "
+                          "servidores executam aperiódicas).")
+        # O Gantt mostra o id numérico "1" como "T1" (como nas figuras do livro); se também existir
+        # uma tarefa chamada "T1", os dois rótulos ficariam iguais. Não é erro (os ids são
+        # diferentes), mas o usuário é avisado para não confundir as linhas.
+        ids = {t.id.upper() for t in self.tarefas}
+        for t in self.tarefas:
+            if t.id.isdigit() and f"T{t.id}" in ids:
+                self.avisos.append(f"Os ids '{t.id}' e 'T{t.id}' aparecem com o mesmo rótulo "
+                                   f"'T{t.id}' no Gantt; considere renomear um deles.")
         vistas = {}
         for t in self.tarefas:
             vistas.setdefault(t.cor, []).append(t.id)
@@ -256,9 +319,10 @@ class LeitorConfiguracao:
     def ler_linha_tarefa(self, linha, ids_existentes):
         """Valida UMA linha de tarefa (mesmo formato do arquivo). Devolve (tcb|None, erros, avisos)."""
         self._ids = {str(i).upper() for i in ids_existentes}
-        self.tarefas, self.erros, self.avisos = [], [], []
+        self.tarefas, self.erros, self.avisos, self.alertas = [], [], [], []
         self._ler_tarefa(linha.strip(), 0)
         return (self.tarefas[0] if self.tarefas else None), self.erros, self.avisos
 
     def __str__(self):
+        """Representação legível, útil em depuração."""
         return f"LeitorConfiguracao({self.descricao})"
