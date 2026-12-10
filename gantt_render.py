@@ -19,7 +19,14 @@ from xml.sax.saxutils import escape
 
 from tcb import chave_ordenacao_id
 
-CELL_W, CELL_H, MARG_X, MARG_Y = 36, 40, 110, 40
+CELL_W, CELL_H, MARG_X, MARG_Y = 36, 64, 110, 40
+# Faixa livre acima e abaixo de cada barra, DENTRO da linha da tarefa, onde ficam os marcadores
+# (chegada, rejeição, esgotada, descarte em cima; fim, reposição, ativação ignorada embaixo).
+# Antes a barra ocupava a linha quase inteira e esses marcadores invadiam a linha vizinha: a
+# reposição do sS1 aparecia na linha do Ps02 e a rejeição da A01 parecia ser da a2.
+MARGEM_MARCADOR = 15
+# Altura das linhas do painel de CPUs: ali não há marcadores, então não precisa da faixa extra.
+CELL_H_CPU = 40
 
 TIPOS_BLOCO = ("EXECUCAO", "EXEC_SERVIDOR", "EXEC_APERIODICA", "SUSPENSAO")
 TIPOS_MARCADOR = ("CHEGADA", "FIM", "DEADLINE_MISS", "ATIVACAO_IGNORADA",
@@ -44,10 +51,11 @@ ITENS_LEGENDA = [
 
 
 def rotulo_tarefa(tid):
-    """Rótulo exibido de uma tarefa. Um ID puramente numérico ('1') vira 'T1' para não ser
-    confundido com um número do eixo. O leitor avisa se isso colidir com um ID 'T1' real."""
-    tid = str(tid)
-    return f"T{tid}" if tid.isdigit() else tid
+    """Rótulo exibido de uma tarefa: o PRÓPRIO ID do arquivo. Antes um ID numérico ('15') virava
+    'T15' no Gantt, mas o log, os avisos e o arquivo continuavam dizendo '15', e o usuário via
+    dois nomes para a mesma tarefa. Os IDs ficam à esquerda do eixo Y e os números do tempo
+    embaixo do eixo X, então não há como confundi-los."""
+    return str(tid)
 
 
 # ------------------------------------------------------------------ primitivas
@@ -171,7 +179,10 @@ def _marcador(prims, tipo, x, y0, y1):
     elif tipo == "ATIVACAO_IGNORADA":
         _seta(prims, x + 5, y1 + 12, y1 + 2, "#ff8c00", (2, 2))
     elif tipo == "SORTEIO":
-        prims.append(_texto(x + 9, (y0 + y1) / 2, "S", "#800080", 10, True))
+        # Fundo branco com borda: o "S" roxo direto sobre a barra (p.ex. azul) ficava invisível
+        cy = (y0 + y1) / 2
+        prims.append(_oval(x + 2, cy - 7, x + 16, cy + 7, "#ffffff", "#800080", 1))
+        prims.append(_texto(x + 9, cy, "S", "#800080", 9, True))
     elif tipo == "REJEICAO":
         prims.append(_oval(x - 5, y0 - 13, x + 5, y0 - 3, None, "#8b0000", 2))
         prims.append(_linha(x - 3.5, y0 - 11.5, x + 3.5, y0 - 4.5, "#8b0000", 2))
@@ -201,7 +212,7 @@ def construir_gantt(tarefas, cpus_info, tick_atual, cell_w=CELL_W, cell_h=CELL_H
     largura = marg_x + n_ticks * cell_w + 60
     y_eixo = marg_y + n * cell_h
     y_cpu = y_eixo + 50
-    altura = y_cpu + len(cpus_info) * cell_h + 30
+    altura = y_cpu + len(cpus_info) * CELL_H_CPU + 30
 
     def xt(t):
         """Converte um tick em coordenada x do desenho."""
@@ -220,8 +231,8 @@ def construir_gantt(tarefas, cpus_info, tick_atual, cell_w=CELL_W, cell_h=CELL_H
     cpu_tick = {}   # (cpu, tick) -> (id da tarefa, cor)
     for tid in ids:
         tcb = tarefas[tid]
-        y0 = marg_y + linha[tid] * cell_h + 3
-        y1 = y0 + cell_h - 6
+        y0 = marg_y + linha[tid] * cell_h + MARGEM_MARCADOR
+        y1 = marg_y + (linha[tid] + 1) * cell_h - MARGEM_MARCADOR
         prims.append(_texto(marg_x - 32, (y0 + y1) / 2, rotulo_tarefa(tid), "#000000", 10, True, "e"))
         prims.append(_rect(marg_x - 26, y0 + 8, marg_x - 8, y1 - 8, _cor(tcb.cor), "#000000"))
 
@@ -238,14 +249,17 @@ def construir_gantt(tarefas, cpus_info, tick_atual, cell_w=CELL_W, cell_h=CELL_H
                     if ev.tipo in ("EXECUCAO", "EXEC_APERIODICA"):
                         via = ev.detalhe if ev.tipo == "EXEC_APERIODICA" else None
                         cpu_tick[(ev.cpu_id, t)] = (tid, tcb.cor, via)
-            elif ev.tipo in TIPOS_MARCADOR:
+        # Marcadores DEPOIS de todas as barras da tarefa: o evento SORTEIO é gravado antes do
+        # bloco de execução do mesmo tick e, desenhado primeiro, ficava escondido atrás da barra.
+        for ev in tcb.historico_eventos:
+            if ev.tipo in TIPOS_MARCADOR:
                 _marcador(prims, ev.tipo, xt(ev.tempo_inicio), y0, y1)
 
     # Painel dos processadores: quem executa em cada CPU e os períodos desligada
     prims.append(_texto(8, y_cpu - 12, "Processadores", "#000000", 9, True, "w"))
     for i, info in enumerate(cpus_info):
-        y0 = y_cpu + i * cell_h + 3
-        y1 = y0 + cell_h - 6
+        y0 = y_cpu + i * CELL_H_CPU + 3
+        y1 = y0 + CELL_H_CPU - 6
         prims.append(_texto(marg_x - 8, (y0 + y1) / 2 - 6, f"CPU {info['id']}", "#000000", 9, True, "e"))
         removida = info.get("removida_em")
         sub = f"off: {info['tempo_desligado']}" if removida is None else f"removida t={removida}"

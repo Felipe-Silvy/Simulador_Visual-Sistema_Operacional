@@ -196,11 +196,22 @@ class LeitorConfiguracao:
             erros.append("ingresso deve ser >= 0")
         if duracao < 1:
             erros.append("duracao deve ser >= 1")
-        if prazo != -1 and prazo < 1:
-            erros.append("prazo deve ser >= 1")
-
         eh_servidor = bool(PADRAO_SERVIDOR.match(raw_id))
         sigla = raw_id[:2].upper() if eh_servidor else None
+
+        # Prazo 0 = "sem deadline" para quem não tem prazo próprio (orientação do professor, seção
+        # 2.8.2: "se a tarefa aperiódica não tem deadline (valor zero), usa-se FIFO"):
+        #  * aperiódica (periodo 0, não servidor): vira "sem prazo", igual ao campo vazio;
+        #  * BS: não tem capacidade nem prazo a cumprir, então 0 vale como "não informado".
+        # Antes o leitor exigia prazo >= 1 para todos e recusava um arquivo válido (req. A.3.3.7).
+        # Periódicas, esporádicas e PS/DS/SS continuam exigindo prazo >= 1: para elas 0 não tem
+        # significado (o deadline venceria no próprio instante da ativação).
+        aperiodica_sem_prazo = prazo == 0 and periodo == 0 and not eh_servidor
+        bs_sem_prazo = prazo == 0 and eh_servidor and sigla == "BS"
+        if bs_sem_prazo:
+            prazo = -1
+        elif prazo != -1 and prazo < 1 and not aperiodica_sem_prazo:
+            erros.append("prazo deve ser >= 1")
         instantes = []
 
         if eh_servidor:
@@ -221,8 +232,11 @@ class LeitorConfiguracao:
             return
 
         # --- prazo padrão ---
-        if prazo == -1:
-            usados.append("prazo")
+        if aperiodica_sem_prazo:
+            prazo = None                # prazo 0 informado: aperiódica sem deadline (fila FIFO)
+        elif prazo == -1:
+            if not bs_sem_prazo:            # 0 explícito no BS não é "valor padrão usado"
+                usados.append("prazo")
             if eh_servidor:
                 prazo = periodo if periodo > 0 else duracao
             elif periodo > 0:
@@ -300,14 +314,6 @@ class LeitorConfiguracao:
             self._alertar("Há tarefas aperiódicas/esporádicas, mas nenhum servidor (BS/PS/DS/SS): "
                           "elas serão rejeitadas pelo teste de escalonabilidade (req. B.1.1: só "
                           "servidores executam aperiódicas).")
-        # O Gantt mostra o id numérico "1" como "T1" (como nas figuras do livro); se também existir
-        # uma tarefa chamada "T1", os dois rótulos ficariam iguais. Não é erro (os ids são
-        # diferentes), mas o usuário é avisado para não confundir as linhas.
-        ids = {t.id.upper() for t in self.tarefas}
-        for t in self.tarefas:
-            if t.id.isdigit() and f"T{t.id}" in ids:
-                self.avisos.append(f"Os ids '{t.id}' e 'T{t.id}' aparecem com o mesmo rótulo "
-                                   f"'T{t.id}' no Gantt; considere renomear um deles.")
         vistas = {}
         for t in self.tarefas:
             vistas.setdefault(t.cor, []).append(t.id)

@@ -288,7 +288,9 @@ class Simulador:
           * a candidata ganha garantia se ela e TODAS as já garantidas cumprem o prazo;
           * qualquer candidata (inclusive periódica ou servidor) é recusada se fizer uma tarefa
             já garantida perder o prazo: a garantia dada antes é preservada.
-        Tarefas que ainda não passaram pela admissão ficam de fora da cópia: cada uma será
+        Periódicas e servidores com ingresso futuro entram na cópia e passam, no ingresso, pelo
+        mesmo teste de carga da simulação real (assim um servidor criado depois pode atender a
+        candidata). Aperiódicas/esporádicas ainda não admitidas ficam de fora: cada uma será
         testada no seu ingresso, já contando com as garantias dadas agora.
         Limites assumidos (pontos de defesa): edições manuais feitas depois mudam o futuro e não
         são cobertas (a edição tem sua própria verificação em admissao.avaliar_edicao); e um
@@ -371,8 +373,19 @@ class Simulador:
             if alvo is None:                        # inserção manual: ainda não está na lista
                 alvo = copy.deepcopy(tcb)
                 copia.tarefas.append(alvo)
-            for t in copia.tarefas:                 # ainda não admitidas: ficam de fora
-                if t is not alvo and t.estado == "NOVA":
+            for t in copia.tarefas:
+                if t is alvo or t.estado != "NOVA":
+                    continue
+                # Periódica ou servidor que ENTRA DEPOIS (ingresso futuro) fica na cópia: no seu
+                # ingresso ela passa, na própria cópia, pelo teste de carga RM/EDF, exatamente
+                # como vai acontecer na simulação real. Sem isso, um servidor criado mais tarde
+                # (Ps02 em t=5 no exemplo do professor) não era considerado, e a A01 (t=3, prazo 6),
+                # que ele atende em 5->6, era recusada. Ela também não pode ser recusada depois
+                # por causa da A01: a sua admissão real refaz esta simulação e vê o mesmo futuro.
+                # Aperiódicas/esporádicas ainda não admitidas ficam de fora: cada uma é testada
+                # no ingresso e pode ser recusada, então não se pode contar com elas.
+                futura_de_carga = not t.eh_aperiodica_ou_esporadica() and t.ingresso > self.relogio
+                if not futura_de_carga:
                     t.estado = "REJEITADA"
             copia._registrar_aceite(alvo, "", [], False)
             alvo.garantida = candidata_garantida
