@@ -13,8 +13,6 @@ class EstadoGUI:
     """
 
     def __init__(self, sim):
-        """Fotografia somente leitura do simulador para a interface. A GUI nunca mexe no motor
-        diretamente, só desenha este objeto."""
         self.tick = sim.relogio
         self.algoritmo = sim.nome_escalonador
         self.quantum = sim.quantum
@@ -75,8 +73,6 @@ def main():
                                      + "\n\nOs detalhes ficam no log da simulação.")
 
     def carregar_arquivo_handler(caminho):
-        """Carrega um arquivo escolhido pelo usuário. Só erros de formato impedem o carregamento.
-        Retorna True/False para a GUI só atualizar o nome do arquivo quando a carga deu certo."""
         leitor = LeitorConfiguracao()
         leitor.ler(caminho)
         # Só erro de FORMATO impede o carregamento (req. A.3.3.6/3.3.7) e aí a janela de erro é
@@ -157,7 +153,6 @@ def main():
         _finalizar(sim)
 
     def retroceder_handler():
-        """Volta um tick. No tick 0 avisa em vez de falhar em silêncio."""
         sim = ctx["sim"]
         if not sim:
             return
@@ -168,8 +163,6 @@ def main():
             gui.criar_mensagem_aviso("Já está no tick inicial (0)!")
 
     def editar_tarefa_handler(task_id, novos_dados):
-        """Aplica a edição de uma tarefa no tick atual (req. A.3.4). O simulador valida e pode
-        recusar com o motivo. Avisa se a cor ficou repetida (req. A.2.1)."""
         sim = ctx["sim"]
         if not sim:
             return False, "Abra um arquivo de configuração primeiro."
@@ -184,9 +177,6 @@ def main():
         return ok, msg
 
     def adicionar_tarefa_handler(linha):
-        """Insere uma tarefa digitada na interface: valida com o mesmo leitor do arquivo e entrega
-        ao simulador, que roda o teste de escalonabilidade na hora quando o ingresso já chegou
-        (req. B.3, cenário 14)."""
         sim = ctx["sim"]
         if not sim:
             return False, "Abra um arquivo de configuração ou crie um novo sistema (botão 'Novo Sistema') primeiro."
@@ -205,8 +195,6 @@ def main():
         return ok, msg
 
     def trocar_algoritmo_handler(nome):
-        """Troca o algoritmo durante a simulação. Se o conjunto atual não passa no teste do novo
-        algoritmo, a troca é feita mas o usuário recebe um aviso."""
         sim = ctx["sim"]
         if not sim:
             gui.criar_mensagem_aviso("Abra um arquivo de configuração primeiro.")
@@ -220,8 +208,6 @@ def main():
             gui.criar_mensagem_aviso(msg)
 
     def alterar_cpus_handler(n):
-        """Altera a quantidade de CPUs durante a simulação e redesenha. O simulador valida (mínimo
-        1) e explica a recusa."""
         sim = ctx["sim"]
         if not sim:
             return False, "Abra um arquivo de configuração ou crie um novo sistema primeiro."
@@ -231,7 +217,6 @@ def main():
         return ok, msg
 
     def alternar_admissao_handler(ativo):
-        """Liga ou desliga o teste de escalonabilidade (modo diagnóstico) e redesenha o status."""
         sim = ctx["sim"]
         if not sim:
             return

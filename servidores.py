@@ -20,11 +20,12 @@ Ganchos que o simulador chama (todos opcionais; o padrão é não fazer nada)
 ao_admitir           quando o teste de escalonabilidade aceita o servidor
 ao_inicio_periodo    a cada início de período (reposição de capacidade do PS/DS)
 repor                a cada tick (reposições agendadas do SS)
-ao_ficar_apto        no tick em que o servidor passa a ter trabalho E capacidade (prazo do SS)
+ao_ficar_apto        no tick em que o servidor passa a ter trabalho E capacidade (abre o
+                     intervalo ativo do SS)
+ao_deixar_apto       no tick em que deixa de ter trabalho ou capacidade (fecha o intervalo do SS)
 consumir             a cada tick em que o servidor executa
 apos_tick            logo depois de um tick em que o servidor executou
 descartar_se_ociosa  a cada tick e após edições manuais (regra de descarte do PS)
-sem_execucao         a cada tick em que o servidor NÃO executou (fecha o intervalo do SS)
 """
 
 
@@ -69,6 +70,9 @@ class ServidorBase:
     def ao_ficar_apto(self, srv, tempo):
         """O servidor acabou de ficar apto (tem tarefa para atender e capacidade)."""
 
+    def ao_deixar_apto(self, srv, tempo):
+        """O servidor deixou de estar apto (ficou sem tarefa, sem capacidade ou foi suspenso)."""
+
     def pode_servir(self, srv):
         """Um servidor com capacidade pode atender a fila. Subclasses refinam (o BS não tem
         capacidade)."""
@@ -91,9 +95,6 @@ class ServidorBase:
     def descartar_se_ociosa(self, srv, fila, tempo):
         """Descarta capacidade sem uso, se a política mandar. Devolve True se descartou."""
         return False
-
-    def sem_execucao(self, srv, tempo):
-        """Gancho chamado em todo tick em que o servidor NÃO executou."""
 
 
 class ServidorBS(ServidorBase):
@@ -184,31 +185,47 @@ class ServidorSS(ServidorBase):
     nas demais tarefas no máximo como uma tarefa periódica comum (Cs, Ts) e é o que torna a
     análise de escalonabilidade do SS igual à de uma periódica.
 
-    "Intervalo de consumo" = sequência contínua de ticks em que o servidor executou:
-      * ABRE no primeiro tick em que consome (`inicio_ocupacao`);
-      * FECHA assim que deixa de consumir por QUALQUER motivo: capacidade zerada, fila vazia,
-        preempção por tarefa de maior prioridade, ou suspensão manual.
-      * Ao fechar, agenda-se (inicio_ocupacao + Ts, quantidade consumida), mesmo que a
-        capacidade NÃO tenha zerado.
+    "Intervalo ativo" (cap. 2, seção 2.8.1, figura 2.17):
+      * ABRE quando o servidor fica APTO: tem pedido pendente (tarefa capturada) E capacidade
+        (`inicio_ocupacao` = esse instante, gancho ao_ficar_apto);
+      * CONTINUA ABERTO se o SS for preemptado por tarefa de prioridade MAIOR: no livro, a
+        preempção de C pela tarefa A em t=5 "não define dois intervalos ativos", porque a
+        prioridade em execução continua maior ou igual à do servidor;
+      * FECHA quando o servidor deixa de estar apto: acabou o trabalho, zerou a capacidade ou
+        foi suspenso (ganchos apos_tick e ao_deixar_apto);
+      * ao fechar, agenda-se (inicio_ocupacao + Ts, capacidade consumida no intervalo).
+    Com isso a figura 2.17 é reproduzida: o consumo de C (antes e depois da preempção por A) é
+    reposto de uma vez em t = 4,5 + 10 = 14,5. É também a regra "início com pedido pendente e
+    capacidade, fim sem pedido ou sem capacidade" discutida no fórum da disciplina.
 
-    Por que fechar também na preempção: se o intervalo continuasse "aberto" durante a
-    preempção, o consumo feito DEPOIS dela seria reposto contando a partir do início do trecho
-    ANTERIOR, ou seja, mais cedo do que Ts ticks após o próprio consumo. A capacidade voltaria
-    antes da hora e o SS poderia consumir mais que Cs por Ts, quebrando a garantia usada pelo
-    teste de escalonabilidade (admissao.py). Cada trecho contínuo precisa da sua própria reposição.
+    Por que continua seguro para o teste de escalonabilidade: toda capacidade consumida no
+    intervalo é reposta Ts depois do INÍCIO do intervalo, nunca antes do próprio consumo + Ts
+    menos o tempo já decorrido; assim, em qualquer janela de Ts ticks o SS consome no máximo
+    Cs, e ele continua podendo ser tratado como uma periódica (Cs, Ts) (resultado de [SSL89]
+    citado no capítulo: "a servidora SS pode ser substituída no teste do RM por uma tarefa
+    periódica com período PSS e tempo de computação CSS").
     """
     sigla = "SS"
     verifica_prazo_proprio = True
 
     def ao_ficar_apto(self, srv, tempo):
-        # Prazo para o EDF: contado a partir de quando o servidor fica ativo (tem trabalho e
-        # capacidade), e não de um consumo antigo. Sem isto a chave do EDF ficaria "vencida"
-        # depois da primeira vez e o SS furaria a fila das periódicas.
-        self.novo_prazo(srv, tempo)
+        # Abre o intervalo ativo (ver docstring da classe) e rearma a detecção de perda do prazo
+        # próprio, que é contada a partir deste instante (perdeu_prazo).
+        # O prazo usado como chave do EDF NÃO é mexido aqui: o professor orientou que "o servidor
+        # é uma tarefa periódica e deve ser tratada como tal", então ele vale início do período
+        # + prazo, renovado em ao_inicio_periodo, igual ao PS e ao DS.
+        if srv.inicio_ocupacao is None:
+            srv.inicio_ocupacao = tempo
+        srv.deadline_perdido = False
+
+    def ao_deixar_apto(self, srv, tempo):
+        # Sem trabalho, sem capacidade ou suspenso: o intervalo ativo termina.
+        if srv.inicio_ocupacao is not None:
+            self._fechar_intervalo(srv)
 
     def ao_inicio_periodo(self, srv, tempo, fila):
-        # Mantém o comportamento original (prazo renovado a cada período, como chave do EDF), mas
-        # sem rearmar a detecção de perda: a do SS depende de apto_desde (ver perdeu_prazo).
+        # Prazo de tarefa periódica (chave do EDF), sem rearmar a detecção de perda: a do SS
+        # depende de apto_desde (ver perdeu_prazo).
         srv.deadline_absoluto = tempo + srv.prazo
         return False
 
@@ -222,7 +239,7 @@ class ServidorSS(ServidorBase):
                 and srv.capacidade_atual > 0 and srv.tarefa_servida is not None)
 
     def consumir(self, srv, tempo):
-        if srv.inicio_ocupacao is None:           # abre um novo intervalo de consumo
+        if srv.inicio_ocupacao is None:           # defensivo: normalmente aberto em ao_ficar_apto
             srv.inicio_ocupacao = tempo
         srv.consumo_ocupacao += 1
         super().consumir(srv, tempo)
@@ -235,15 +252,13 @@ class ServidorSS(ServidorBase):
         srv.consumo_ocupacao = 0
 
     def apos_tick(self, srv, fila, tempo):
-        # O servidor executou neste tick: o intervalo só acaba se a capacidade zerou ou se não
-        # há mais o que atender (nem a tarefa atual nem fila).
+        # O servidor executou neste tick: o intervalo acaba se a capacidade zerou ou se não há
+        # mais o que atender (nem a tarefa atual nem fila). apto_desde volta a None para que, quando
+        # a capacidade for reposta, o simulador veja o servidor "ficar apto" de novo e um NOVO
+        # intervalo seja aberto naquele instante (e não herde o início do intervalo anterior).
         if srv.capacidade_atual <= 0 or (srv.tarefa_servida is None and not fila):
             self._fechar_intervalo(srv)
-
-    def sem_execucao(self, srv, tempo):
-        # Não executou neste tick (preemptado, suspenso, sem CPU...): o trecho contínuo acabou.
-        if srv.inicio_ocupacao is not None:
-            self._fechar_intervalo(srv)
+            srv.apto_desde = None
 
     def repor(self, srv, tempo):
         """SS: aplica as reposições agendadas que já venceram. Cada uma devolve só o que foi

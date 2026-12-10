@@ -65,6 +65,12 @@ class Simulador:
         #  * tarefas que o BS executava no tick anterior (desempate "quem já executava", req. A.4.3).
         self._servidores_executaram = set()
         self._executadas_pelo_bs = []
+        # Cópias usadas para "olhar o futuro" (teste de aceitação por simulação antecipada e
+        # previsão de admissão, ver _copia_para_previsao): não gravam snapshots e, no caso do teste
+        # de aceitação, não abrem outra simulação antecipada dentro de si mesmas.
+        self._sem_historico = False
+        self._em_verificacao = False
+        self._admitindo_no_tick = False
         self.historico = HistoricoSimulacao()
         self.registrar_log("INFO", f"Simulação carregada: {len(tarefas)} tarefa(s), "
                                    f"algoritmo {self.nome_escalonador}, {num_cpus} CPU(s), "
@@ -198,6 +204,11 @@ class Simulador:
         self._servidores_executaram = set()
         self._devolver_tarefas_do_bs()
         self._admitir_tarefas()
+        self._resto_do_tick()
+
+    def _resto_do_tick(self):
+        """Passos do tick que vêm DEPOIS da admissão. Separado para o teste de aceitação por
+        simulação antecipada continuar, numa cópia, o tick em que a admissão está acontecendo."""
         self._ativar_tarefas()
         self._repor_capacidade_servidores()
         self._verificar_deadlines()
@@ -208,11 +219,11 @@ class Simulador:
         escolhidas, sorteadas = self._escolher()
         self._aplicar_decisao(escolhidas, sorteadas)
         self._executar_tick()
-        self._fechar_intervalos_servidores()
         self._atualizar_estado_servidores()
         self._verificar_termino_servidores()
         self.relogio += 1
-        self._salvar_snapshot()
+        if not self._sem_historico:
+            self._salvar_snapshot()
 
     # ------------------------------------------------------------- admissão
     @staticmethod
@@ -245,6 +256,10 @@ class Simulador:
         pendentes = [t for t in self._pendentes(tarefas, relogio) if t is not tcb]
         ok, motivo, avisos = avaliar(tcb, admitidas, len(self.processadores),
                                      self.nome_escalonador, pendentes, relogio)
+        # Teste de aceitação por simulação antecipada: só na admissão REAL (conjunto e relógio do
+        # próprio simulador) e nunca dentro de uma cópia que já é uma verificação.
+        if tarefas is self.tarefas and relogio == self.relogio and not self._em_verificacao:
+            ok, motivo, avisos = self._aceitacao_dinamica(tcb, ok, motivo, avisos, admitidas)
         if ok:
             return True, motivo, avisos, False
         # Mesmo no modo diagnóstico, aperiódica sem NENHUM servidor é recusada: ela nunca
@@ -253,6 +268,149 @@ class Simulador:
         if self.admissao_ativa or sem_servidor:
             return False, motivo, avisos, False
         return True, motivo, avisos, True
+
+    # ------------------------------------------- teste de aceitação dinâmico
+    def _aceitacao_dinamica(self, tcb, ok, motivo, avisos, admitidas):
+        """
+        Teste de aceitação "junto com as tarefas previamente garantidas" (cap. 2, seções 2.3 e
+        2.8: "um teste de aceitação é necessário para verificar a escalonabilidade da tarefa
+        aperiódica recém chegada junto com as tarefas previamente garantidas. Se o teste falha a
+        tarefa aperiódica é descartada").
+
+        Por que existe: o limite analítico de admissao.py, (ceil(W/Cs)+1)*Ts, vale para QUALQUER
+        estado do servidor (pior caso: a tarefa chega logo depois de a capacidade acabar). Com
+        prazos curtos, como no caso de teste do professor (prazo 2 a 5 num servidor de período
+        10 ou 15), ele recusa tudo, mesmo quando o servidor está cheio e ocioso e a tarefa
+        terminaria muito antes do prazo. Aqui o estado REAL é conhecido (capacidade de cada
+        servidor, reposições agendadas, fila, CPUs), e o futuro das tarefas já aceitas é
+        determinístico (periódicas, instantes das esporádicas e aperiódicas já admitidas). Então
+        uma cópia do sistema é simulada até o último prazo a proteger:
+          * a candidata ganha garantia se ela e TODAS as já garantidas cumprem o prazo;
+          * qualquer candidata (inclusive periódica ou servidor) é recusada se fizer uma tarefa
+            já garantida perder o prazo: a garantia dada antes é preservada.
+        Tarefas que ainda não passaram pela admissão ficam de fora da cópia: cada uma será
+        testada no seu ingresso, já contando com as garantias dadas agora.
+        Limites assumidos (pontos de defesa): edições manuais feitas depois mudam o futuro e não
+        são cobertas (a edição tem sua própria verificação em admissao.avaliar_edicao); e um
+        empate resolvido por SORTEIO (critério 5) pode cair diferente na simulação real.
+        """
+        tem_servidor = any(s.eh_servidor() for s in admitidas)
+        quer_garantia = (tcb.eh_aperiodica_ou_esporadica() and tcb.prazo != SEM_PRAZO
+                         and tem_servidor)
+        garantida_pela_analise = ok and motivo.startswith(MOTIVO_GARANTIDA)
+        # Só aperiódicas/esporádicas usam a simulação para serem ACEITAS: periódicas e servidores
+        # continuam dependendo só da análise de carga (RM/EDF), que vale para sempre e não só até
+        # um horizonte. Sem nenhum servidor a aperiódica nunca executaria: continua recusada.
+        if tcb.eh_aperiodica_ou_esporadica() and tem_servidor and (
+                not ok or (quer_garantia and not garantida_pela_analise)):
+            perdas, fim = self._simular_antecipado(tcb, candidata_garantida=quer_garantia)
+            if not perdas:
+                avisos = [a for a in avisos if "BS" not in a] if quer_garantia else avisos
+                if quer_garantia:
+                    return True, (f"{MOTIVO_GARANTIDA} pelo teste de aceitação (simulação do estado "
+                                  f"atual até t={fim}: ela e as já garantidas cumprem o prazo)"), avisos
+                return True, (f"aperiódica sem prazo; pelo teste de aceitação (simulação do estado "
+                              f"atual até t={fim}) as já garantidas continuam cumprindo o prazo"), avisos
+            if not ok:
+                return False, (f"{motivo}; e a simulação do estado atual confirma: "
+                               f"{self._descrever_perdas(perdas, tcb)}"), avisos
+        if ok and self._ha_garantias_a_proteger(tcb):
+            perdas, _ = self._simular_antecipado(tcb, candidata_garantida=garantida_pela_analise)
+            if perdas:
+                return False, (f"pela simulação do estado atual, "
+                               f"{self._descrever_perdas(perdas, tcb)}"), avisos
+        return ok, motivo, avisos
+
+    def _ha_garantias_a_proteger(self, tcb):
+        """Há alguma aperiódica/esporádica garantida, com prazo, ainda por terminar?"""
+        return any(t is not tcb and t.garantida and t.prazo != SEM_PRAZO
+                   and t.estado not in ESTADOS_TERMINAIS for t in self.tarefas)
+
+    @staticmethod
+    def _descrever_perdas(perdas, tcb):
+        """Texto da recusa a partir de [(id, instante da perda)]."""
+        primeira = {}                     # só a primeira perda de cada tarefa, em ordem de tempo
+        for tid, quando in sorted(perdas, key=lambda p: p[1]):
+            primeira.setdefault(str(tid), quando)
+        partes = []
+        for tid, quando in primeira.items():
+            quem = "ela mesma" if tid == str(tcb.id) else f"'{tid}' (já garantida)"
+            partes.append(f"{quem} perderia o prazo em t={quando}")
+        return "; ".join(partes)
+
+    def _copia_para_previsao(self):
+        """
+        Cópia do simulador para olhar o futuro sem mexer no original. Filas, CPUs e tarefas são
+        copiados JUNTOS (um único deepcopy) para continuarem apontando uns para os outros; o
+        histórico de snapshots e o log não são copiados (não são necessários e seriam caros).
+        """
+        copia = copy.copy(self)
+        (copia.processadores, copia.tarefas, copia.fila_prontos, copia.fila_aperiodicas,
+         copia.processadores_removidos, copia._executadas_pelo_bs) = copy.deepcopy(
+            (self.processadores, self.tarefas, self.fila_prontos, self.fila_aperiodicas,
+             self.processadores_removidos, self._executadas_pelo_bs))
+        copia._servidores_executaram = set(self._servidores_executaram)
+        copia.escalonador = copy.copy(self.escalonador)
+        copia.log = []
+        copia.historico = HistoricoSimulacao()
+        copia._sem_historico = True
+        return copia
+
+    def _simular_antecipado(self, tcb, candidata_garantida):
+        """
+        Roda, numa cópia, o futuro com a candidata aceita e devolve ([(id, instante)] das tarefas
+        garantidas que perderiam o prazo, instante final verificado). Funciona tanto no meio do
+        tick (chamado por _admitir_tarefas: a cópia termina o tick atual) quanto entre ticks
+        (inserção manual).
+        """
+        estado_aleatorio = random.getstate()      # a cópia não pode alterar os sorteios reais
+        try:
+            copia = self._copia_para_previsao()
+            copia._em_verificacao = True
+            alvo = next((t for t in copia.tarefas if str(t.id) == str(tcb.id)), None)
+            if alvo is None:                        # inserção manual: ainda não está na lista
+                alvo = copy.deepcopy(tcb)
+                copia.tarefas.append(alvo)
+            for t in copia.tarefas:                 # ainda não admitidas: ficam de fora
+                if t is not alvo and t.estado == "NOVA":
+                    t.estado = "REJEITADA"
+            copia._registrar_aceite(alvo, "", [], False)
+            alvo.garantida = candidata_garantida
+            protegidas = [t for t in copia.tarefas if t.garantida and t.prazo != SEM_PRAZO
+                          and t.estado not in ESTADOS_TERMINAIS]
+            if not protegidas:
+                return [], copia.relogio
+            horizonte = max(self._ultimo_prazo(t) for t in protegidas)
+            perdas_antes = {id(t): self._contar_perdas(t) for t in protegidas}
+            if self._admitindo_no_tick:            # chamado durante a admissão do tick atual
+                copia._resto_do_tick()
+            while (copia.relogio <= horizonte and copia.relogio < copia.limite_ticks
+                   and not copia._terminou()):
+                copia.tick()
+            perdas = []
+            for t in protegidas:
+                novas = [e for e in t.historico_eventos if e.tipo == "DEADLINE_MISS"]
+                for e in novas[perdas_antes[id(t)]:]:
+                    perdas.append((t.id, e.tempo_inicio))
+            return perdas, horizonte
+        finally:
+            random.setstate(estado_aleatorio)
+
+    def _ultimo_prazo(self, t):
+        """Último instante em que um prazo de `t` vence (instância atual ou ocorrências futuras)."""
+        if t.estado in ESTADOS_INSTANCIA_ATIVA:
+            fim = t.deadline_absoluto
+        else:
+            fim = max(t.ingresso, self.relogio) + t.prazo
+        if t.tipo == "ESPORADICA":
+            futuras = [x for x in t.instantes_esporadicos if x >= self.relogio]
+            if futuras:
+                fim = max(fim, max(futuras) + t.prazo)
+        return fim
+
+    @staticmethod
+    def _contar_perdas(t):
+        return sum(1 for e in t.historico_eventos if e.tipo == "DEADLINE_MISS")
 
     def _registrar_aceite(self, tcb, motivo, avisos, forcada):
         tcb.estado = "AGUARDANDO"      # a tarefa aceita já conta na análise da próxima da fila
@@ -280,36 +438,42 @@ class Simulador:
         """Teste de escalonabilidade no instante de criação de cada tarefa (req. B.3)."""
         novas = [t for t in self.tarefas if t.estado == "NOVA" and t.ingresso <= self.relogio]
         novas.sort(key=self._ordem_admissao)
-        for tcb in novas:
-            aceita, motivo, avisos, forcada = self._decidir_admissao(tcb)
-            if aceita:
-                self._registrar_aceite(tcb, motivo, avisos, forcada)
-            else:
-                self._registrar_rejeicao(tcb, motivo)
+        self._admitindo_no_tick = True     # o teste de aceitação precisa terminar ESTE tick na cópia
+        try:
+            for tcb in novas:
+                aceita, motivo, avisos, forcada = self._decidir_admissao(tcb)
+                if aceita:
+                    self._registrar_aceite(tcb, motivo, avisos, forcada)
+                else:
+                    self._registrar_rejeicao(tcb, motivo)
+        finally:
+            self._admitindo_no_tick = False
 
     def prever_admissao(self):
         """
-        Previsão do teste de escalonabilidade para TODAS as tarefas ainda NOVAS, em ordem de
-        ingresso, feita sobre CÓPIAS (não altera a simulação). Devolve [(id, ingresso, motivo)]
-        das que seriam rejeitadas. Para as que entram no tick atual o resultado é exato (é o mesmo
-        cálculo da admissão real); para as que entram depois é uma estimativa, confirmada no tick
-        do ingresso. Existe para o usuário ver as rejeições logo ao abrir o arquivo (cenário 14:
+        Previsão do teste de escalonabilidade para TODAS as tarefas ainda NOVAS, feita numa CÓPIA
+        do simulador (não altera a simulação). Devolve [(id, ingresso, motivo)] das que seriam
+        rejeitadas. Existe para o usuário ver as rejeições logo ao abrir o arquivo (cenário 14:
         "deve ser rejeitado antes de rodar"), sem perder a regra de admitir no ingresso (req. B.3).
+        A cópia é simulada até o último ingresso, com a MESMA admissão da simulação real (inclusive
+        o teste de aceitação por simulação antecipada, que depende do estado do sistema em cada
+        instante); por isso a previsão coincide com o que vai acontecer, salvo edições manuais.
         """
-        tarefas = copy.deepcopy(self.tarefas)
-        novas = sorted((t for t in tarefas if t.estado == "NOVA"),
-                       key=lambda t: (max(t.ingresso, self.relogio),) + self._ordem_admissao(t))
-        rejeitadas = []
-        for tcb in novas:
-            instante = max(tcb.ingresso, self.relogio)
-            aceita, motivo, _, _ = self._decidir_admissao(tcb, tarefas, instante)
-            if aceita:
-                tcb.estado = "AGUARDANDO"
-                tcb.garantida = motivo.startswith(MOTIVO_GARANTIDA)
-            else:
-                tcb.estado = "REJEITADA"
-                rejeitadas.append((str(tcb.id), instante, motivo))
-        return rejeitadas
+        novas = [t for t in self.tarefas if t.estado == "NOVA"]
+        if not novas:
+            return []
+        estado_aleatorio = random.getstate()
+        try:
+            copia = self._copia_para_previsao()
+            ultimo = max(t.ingresso for t in novas)
+            while copia.relogio <= ultimo and copia.relogio < copia.limite_ticks:
+                copia.tick()
+        finally:
+            random.setstate(estado_aleatorio)
+        ids = {str(t.id) for t in novas}
+        rejeitadas = [(str(t.id), max(t.ingresso, self.relogio), t.motivo_rejeicao)
+                      for t in copia.tarefas if str(t.id) in ids and t.estado == "REJEITADA"]
+        return sorted(rejeitadas, key=lambda r: r[1])
 
     # ------------------------------------------------------------ ativações
     def _deve_ativar(self, tcb):
@@ -396,9 +560,10 @@ class Simulador:
     def _atualizar_aptidao_servidores(self):
         """
         Marca o instante em que cada servidor (não-BS) fica apto a executar, isto é, passa a ter
-        tarefa a atender E capacidade. O Sporadic Server usa esse instante como base do seu prazo
-        no EDF. Fica em None enquanto o servidor não está apto, para o próximo período de
-        atividade começar com um prazo novo.
+        tarefa a atender E capacidade, e avisa a política quando ele fica apto e quando deixa de
+        estar. O Sporadic Server usa esses dois momentos para abrir e fechar o seu "intervalo
+        ativo" (base das reposições, figura 2.17 do capítulo) e conta o prazo próprio a partir de
+        apto_desde. Fica em None enquanto o servidor não está apto.
         """
         for srv in self._servidores():
             politica = obter_servidor(srv)
@@ -408,17 +573,9 @@ class Simulador:
                 srv.apto_desde = self.relogio
                 politica.ao_ficar_apto(srv, self.relogio)
             elif not apto:
+                if srv.apto_desde is not None or srv.inicio_ocupacao is not None:
+                    politica.ao_deixar_apto(srv, self.relogio)    # SS: fecha o intervalo ativo
                 srv.apto_desde = None
-
-    def _fechar_intervalos_servidores(self):
-        """
-        Avisa os servidores que NÃO executaram neste tick. É o que permite ao Sporadic Server
-        fechar o intervalo de consumo quando é preemptado ou suspenso (agendando a reposição
-        daquilo que já gastou) em vez de só fechá-lo quando a capacidade zera.
-        """
-        for srv in self._servidores():
-            if srv.id not in self._servidores_executaram:
-                obter_servidor(srv).sem_execucao(srv, self.relogio)
 
     def _checar_prazo_servidor(self, srv):
         """Marca DEADLINE_MISS na linha do servidor que não entregou a capacidade no prazo."""
@@ -451,20 +608,24 @@ class Simulador:
     # ------------------------------------------------- fila de aperiódicas
     def _proxima_aperiodica(self):
         """
-        Política de atendimento da fila: FIFO por chegada; desempate pelos critérios do req. A.4.3:
-        (1) a que executava no tick anterior (só acontece com a tarefa que o BS devolveu),
-        (2) prazo, (3) ingresso, (4) duração e (5) SORTEIO, com marcador no Gantt quando ela
-        começar a executar.
-        FIFO foi escolhido porque casa com a análise de admissão (admissao._avaliar_aperiodica):
-        ela calcula o tempo de resposta somando o trabalho já pendente, e isso só é válido se
-        uma tarefa que chega depois nunca passa na frente das que já estavam esperando.
+        Política de atendimento da fila (cap. 2, seção 2.8.2, e orientação do professor): tarefa
+        COM prazo é escolhida por EDF (menor deadline absoluto primeiro); tarefa SEM prazo
+        (deadline infinito) fica depois de todas as que têm prazo e, entre si, em FIFO (ordem
+        de chegada). Desempates restantes pelo req. A.4.3: (1) a que executava no tick anterior
+        (só acontece com a tarefa que o BS devolveu), depois a ordem de chegada, (3) ingresso,
+        (4) duração e (5) SORTEIO, com marcador no Gantt quando ela começar a executar.
+        A escolha é NÃO preemptiva dentro do servidor: a tarefa capturada continua com ele até
+        terminar, mesmo sem CPU ou sem capacidade (resposta do professor: "Sim, continua presa").
+        Uma tarefa de prazo menor que chega depois passa à frente apenas das que ainda estão NA
+        FILA; o teste de admissão confere que as que foram ultrapassadas continuam garantidas
+        (admissao._protege_ultrapassadas).
         """
         def chave(t):
-            """Chave de ordenação da fila de aperiódicas: FIFO por ativação e depois os critérios
-            de desempate do req. A.4.3. Empate restante é resolvido por sorteio com ícone no
-            Gantt."""
+            """Chave de ordenação da fila de aperiódicas: EDF (deadline absoluto; sem prazo =
+            infinito, logo por último) e FIFO por chegada como desempate e entre as sem prazo.
+            Empate restante é resolvido por sorteio com ícone no Gantt."""
             executava = any(t is x for x in self._executadas_pelo_bs)
-            return (t.instante_ativacao, 0 if executava else 1, t.deadline_absoluto, t.ingresso, t.duracao)
+            return (t.deadline_absoluto, 0 if executava else 1, t.instante_ativacao, t.ingresso, t.duracao)
         menor = min(chave(t) for t in self.fila_aperiodicas)
         empatadas = [t for t in self.fila_aperiodicas if chave(t) == menor]
         alvo = random.choice(empatadas) if len(empatadas) > 1 else empatadas[0]
@@ -942,9 +1103,10 @@ class Simulador:
                               f"desligado).{nota}\nO teste reprovaria: {motivo}.{extra}")
             return True, f"Tarefa '{tcb.id}' aceita: {motivo}.{nota}{extra}"
 
-        aceita, motivo, _, _ = self._decidir_admissao(tcb, relogio=tcb.ingresso)
-        previsao = "seria ACEITA" if aceita else f"seria REJEITADA ({motivo})"
         self.tarefas.append(tcb)
+        # Previsão pela mesma simulação em cópia usada no aviso ao abrir o arquivo.
+        recusa = next((m for tid, _, m in self.prever_admissao() if tid == str(tcb.id)), None)
+        previsao = "seria ACEITA" if recusa is None else f"seria REJEITADA ({recusa})"
         self.registrar_log("INFO", f"Tarefa '{tcb.id}' criada manualmente; será submetida ao teste "
                                    f"de escalonabilidade no tick {tcb.ingresso}.{nota}")
         self._substituir_snapshot_atual()

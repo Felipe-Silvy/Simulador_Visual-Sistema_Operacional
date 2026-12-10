@@ -304,7 +304,12 @@ def avaliar(candidata, admitidas, num_cpus, algoritmo, pendentes, relogio=None):
 
 
 def _backlog(pendentes, candidata, relogio):
-    """Soma do trabalho à frente da candidata na fila FIFO de aperiódicas."""
+    """
+    Trabalho que pode ficar à frente da candidata na fila de aperiódicas. Soma TODAS as
+    pendentes: com a fila em EDF, as de prazo maior não ficariam à frente, mas as que já foram
+    capturadas por um servidor continuam com ele (atendimento não preemptivo) e a função não
+    sabe quais são. Somar todas é um limite superior: nunca garante a mais.
+    """
     if relogio is None:      # chamada antiga (sem relógio): só instâncias em andamento
         return sum(max(0, t.duracao - t.tempo_executado) for t in pendentes
                    if t is not candidata and t.estado in ESTADOS_INSTANCIA_ATIVA)
@@ -362,6 +367,15 @@ def _avaliar_aperiodica(candidata, admitidas, pendentes, restante=None, prazo=No
 
     prazo_c = candidata.prazo if prazo is None else prazo
     if prazo_c == SEM_PRAZO:
+        # Ela não tem prazo a garantir, mas pode atrasar quem tem: depois de capturada, fica com
+        # o servidor até terminar (atendimento não preemptivo), e uma ocorrência futura de
+        # esporádica já garantida pode ficar esperando atrás dela. Encontrado no teste de
+        # estresse: aperiódica sem prazo de 4 ticks num DS 1/5 fazia a esporádica perder o prazo.
+        if garantidos:
+            ok, motivo = _protege_esporadicas(candidata, admitidas, pendentes, garantidos, relogio,
+                                              candidata.duracao if restante is None else restante)
+            if not ok:
+                return False, motivo, avisos
         return True, "aperiódica sem prazo: nada a garantir", avisos
 
     limite = None
@@ -382,6 +396,9 @@ def _avaliar_aperiodica(candidata, admitidas, pendentes, restante=None, prazo=No
         if limite <= prazo_c:
             ok, motivo = _protege_esporadicas(candidata, admitidas, pendentes, garantidos, relogio,
                                               trabalho_proprio)
+            if ok:
+                ok, motivo = _protege_ultrapassadas(candidata, admitidas, pendentes, garantidos,
+                                                    relogio, trabalho_proprio, prazo_c)
             if not ok:
                 return False, motivo, avisos
             return True, f"{MOTIVO_GARANTIDA} conclusão em até {limite} ticks", avisos
@@ -437,6 +454,39 @@ def _protege_esporadicas(candidata, admitidas, pendentes, garantidos, relogio, t
         if limite > s_esp.prazo:
             return False, (f"aceitá-la faria a esporádica '{s_esp.id}' (já aceita) perder a garantia: "
                            f"ocorrência futura terminaria em até {limite} > prazo {s_esp.prazo}")
+    return True, ""
+
+
+def _protege_ultrapassadas(candidata, admitidas, pendentes, garantidos, relogio, trabalho_proprio,
+                           prazo_c):
+    """
+    Com a fila em EDF (seção 2.8.2), a candidata passa à frente das tarefas já aceitas que têm
+    deadline absoluto MAIOR que o dela. Cada uma dessas que recebeu garantia precisa continuar
+    garantida com o trabalho da candidata somado ao que já está à frente dela; senão a admissão
+    da candidata quebraria uma promessa já feita, e a candidata é recusada.
+    Tarefas sem prazo não têm o que garantir; empate de deadline mantém a ordem de chegada
+    (FIFO), então quem já estava na fila continua à frente.
+    """
+    if relogio is None or prazo_c == SEM_PRAZO:
+        return True, ""
+    fim_candidata = relogio + prazo_c
+    extra_candidata = candidata.duracao if candidata.tipo == "ESPORADICA" else 0
+    for x in pendentes:
+        if x is candidata or not x.garantida or x.prazo == SEM_PRAZO:
+            continue
+        restante, prazo_x = _restante_e_prazo(x, relogio, tolerar_vencido=True)
+        if restante is None:                    # aceita e chegando neste tick
+            restante, prazo_x = x.duracao, x.prazo
+        if prazo_x == SEM_PRAZO or relogio + prazo_x <= fim_candidata:
+            continue                            # x continua à frente da candidata
+        trabalho = (sum(trabalho_pendente(t, relogio) for t in pendentes
+                        if t is not x and t is not candidata)
+                    + restante + trabalho_proprio + extra_candidata
+                    + _ocorrencias_esporadicas(admitidas, x, relogio))
+        limite = _limite_resposta(trabalho, garantidos)
+        if limite > prazo_x:
+            return False, (f"pela fila EDF ela passaria à frente de '{x.id}' (já aceita), que "
+                           f"terminaria em até {limite} ticks > prazo restante {prazo_x}")
     return True, ""
 
 
